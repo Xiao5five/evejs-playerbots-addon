@@ -24,6 +24,36 @@ const ROLE_CAPABILITY_GAPS = Object.freeze({
 
 let durableScheduler = null;
 let activeAutonomyCycle = null;
+
+// The scheduler's request queue can fill on a busy server ("Authority queue
+// is full", AUTHORITY_OVERLOADED). A step that could not be scheduled then
+// was simply lost: the route or job never moved again, which left bots
+// sitting at gates. Retry a refused schedule a few times with growing waits
+// (about 30 s in all) before giving up; the periodic repair below catches the rest.
+const overloadStats = { retried: 0, recovered: 0, gaveUp: 0 };
+function isOverloaded(error) {
+  return Boolean(error && (error.code === "AUTHORITY_OVERLOADED" || /queue is full/i.test(String(error.message || ""))));
+}
+async function withOverloadRetry(call, attempts = 6) {
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const result = await call();
+      if (attempt > 0) overloadStats.recovered += 1;
+      return result;
+    } catch (error) {
+      if (!isOverloaded(error)) throw error;
+      lastError = error;
+      overloadStats.retried += 1;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.min(10_000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250));
+        if (timer.unref) timer.unref();
+      });
+    }
+  }
+  overloadStats.gaveUp += 1;
+  throw lastError;
+}
 const activeAutonomyChunks = new Map();
 const activeDirectorThinkWakes = new Map();
 let directorAssignmentBatchPromise = null;
@@ -260,12 +290,61 @@ function getAutonomySnapshot() {
     : null;
 }
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
+function readCharacterRecord(characterID, characterState = require("../character/characterState")) {
+  const reader = characterState && (
+    characterState.peekCharacterRecord ||
+    characterState.readSharedCharacterRecord ||
+    characterState.getCharacterRecord
+  );
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function saveAutonomySnapshot(snapshot) {
   const result = repo.write(TABLE, "/_autonomy", snapshot);
   if (!result.success) {
     throw new Error(result.errorMsg || "PLAYERBOT_AUTONOMY_WRITE_FAILED");
   }
-  const flush = repo.flushTableSync(TABLE);
+  const flush = flushRowsSyncOrTable(repo, TABLE, ["_autonomy"]);
   if (!flush || flush.success !== true) {
     throw new Error(flush && flush.errorMsg || "PLAYERBOT_AUTONOMY_FLUSH_FAILED");
   }
@@ -316,12 +395,12 @@ async function scheduleNavigationTask(taskID, dueAtMs = Date.now() + 1000) {
     const pilotID = Math.trunc(Number(task.characterID || (task.payload && task.payload.characterID) || (task.provider && task.provider.characterID)) || 0);
     if (pilotID > 0 && urgentPilot(pilotID)) payload.urgent = true;
   } catch (_) { /* not urgent */ }
-  return durableScheduler.schedule({
+  return withOverloadRetry(() => durableScheduler.schedule({
     jobID: `playerbots:navigation:${normalizedTaskID}:${normalizedDueAtMs}`,
     type: NAVIGATION_JOB_TYPE,
     dueAtMs: normalizedDueAtMs,
     payload,
-  });
+  }));
 }
 
 async function ensureNavigationTask(taskID, dueAtMs = null) {
@@ -380,7 +459,7 @@ const FLEET_WAIT_RETRY_MS = 3_000;
 function commanderWaitsForFleet(characterID) {
   try {
     const fleets = require("./playerBotFleetCommandRuntime");
-    const character = require("../character/characterState").getCharacterRecord(Number(characterID)) || {};
+    const character = readCharacterRecord(Number(characterID));
     const docked = Number(character.stationID || character.structureID) > 0;
     return fleets.commanderShouldWait(characterID, docked ? "undock" : "jump",
       docked ? "" : String(Number(character.solarSystemID) || 0)) === true;
@@ -447,6 +526,13 @@ function releaseStalledRoute(task) {
 async function handleNavigationJob(job = {}) {
   const taskID = String(job && job.payload && job.payload.taskID || "").trim().toUpperCase();
   if (!taskID) return { processed: false, reason: "missing-task-id" };
+  // New hires are being created, or the player override is on: no new travel leg starts.
+  try {
+    if (require("./playerBotHiringRuntime").isSeeding() || require("./playerBotOverrideRuntime").isOn()) {
+      await scheduleNavigationTask(taskID, Date.now() + 20_000);
+      return { processed: false, reason: "paused-for-hiring" };
+    }
+  } catch (_) { /* no hiring */ }
   const tasks = require("./playerBotTaskRuntime");
   const queuedTask = tasks.getTask(taskID);
   const stalled = await releaseStalledRouteDurable(queuedTask);
@@ -564,7 +650,7 @@ async function handleNavigationJob(job = {}) {
 // (payload.urgent), so it reacts in seconds, not behind out-of-sight work.
 function urgentPilot(characterID) {
   try {
-    const record = require("../character/characterState").getCharacterRecord(characterID) || {};
+    const record = readCharacterRecord(characterID);
     const systemID = Math.trunc(Number(record.solarSystemID) || 0);
     if (!systemID) return false;
     const watched = require("./playerBotQuietTravelRuntime").playerSystems();
@@ -590,7 +676,7 @@ function createIndustryCycleStepJob(characterID, dueAtMs = Date.now() + 1000) {
 
 async function scheduleIndustryCycleStep(characterID, dueAtMs = Date.now() + 1000) {
   if (!durableScheduler) throw new Error("PLAYERBOT_SCHEDULER_NOT_BOUND");
-  return durableScheduler.schedule(createIndustryCycleStepJob(characterID, dueAtMs));
+  return withOverloadRetry(() => durableScheduler.schedule(createIndustryCycleStepJob(characterID, dueAtMs)));
 }
 
 async function ensureIndustryCycleStep(characterID, dueAtMs = null) {
@@ -705,6 +791,13 @@ async function ensureActiveBotStep(characterID, options = {}) {
 async function handleIndustryCycleJob(job = {}) {
   const characterID = Math.trunc(Number(job && job.payload && job.payload.characterID));
   if (!characterID) return { processed: false, reason: "missing-character-id" };
+  // The player override: industry steps wait too.
+  try {
+    if (require("./playerBotOverrideRuntime").isOn()) {
+      await scheduleIndustryCycleStep(characterID, Date.now() + 30_000);
+      return { processed: false, reason: "player-override" };
+    }
+  } catch (_) { /* no override */ }
   const playerBots = getPlayerBotRuntime();
   const roster = typeof playerBots.getPlanningRoster === "function"
     ? playerBots.getPlanningRoster() : playerBots.listBots();
@@ -810,8 +903,10 @@ async function wakeStep(characterID) {
 }
 
 function activeWorkOf(characterID) {
-  const operation = require("./playerBotOperationRuntime").getOperation(characterID);
-  const cycle = require("./playerBotIndustryCycleRuntime").getCycle(characterID);
+  const opMod = require("./playerBotOperationRuntime");
+  const cycMod = require("./playerBotIndustryCycleRuntime");
+  const operation = typeof opMod.peekOperation === "function" ? opMod.peekOperation(characterID) : opMod.getOperation(characterID);
+  const cycle = typeof cycMod.peekCycle === "function" ? cycMod.peekCycle(characterID) : cycMod.getCycle(characterID);
   return {
     operation: operation && ["active", "holding"].includes(operation.status) ? operation : null,
     cycle: cycle && ["active", "holding"].includes(cycle.status) ? cycle : null,
@@ -908,6 +1003,34 @@ function summarizeSpecialties(bots, piSummary, tradeSummary, industrySummary) {
 
 const PENDING_CYCLES_CHECK_MS = 30 * 60_000;
 let lastPendingCyclesCheckAt = 0;
+const pendingNavigationCheckMs = () => Math.max(60_000, Number(typeof process !== "undefined" && process.env.EVEJS_PLAYER_BOTS_ROUTE_REPAIR_MS) || 3 * 60_000);
+let lastNavigationRepair = null;
+let navigationRepairTimer = null;
+let navigationRepairRunning = false;
+// Routes left without a wake-up job (a refused schedule, a lost lease) are
+// re-queued every few minutes on their own timer; before, only a restart did that.
+async function repairNavigation() {
+  if (!durableScheduler || navigationRepairRunning) return null;
+  navigationRepairRunning = true;
+  try {
+    const repaired = await ensurePendingNavigationTasks();
+    lastNavigationRepair = { at: new Date().toISOString(), ...repaired };
+    if (repaired.scheduled > 0) {
+      require("../../utils/logger").warn(`[PlayerBots] Re-queued ${repaired.scheduled} route(s) that had no next step (of ${repaired.pending} queued).`);
+    }
+    return repaired;
+  } catch (error) {
+    lastNavigationRepair = { at: new Date().toISOString(), error: String(error && error.message || error).slice(0, 200) };
+    return null;
+  } finally {
+    navigationRepairRunning = false;
+  }
+}
+function startNavigationRepair() {
+  if (navigationRepairTimer) return;
+  navigationRepairTimer = setInterval(() => { if (require("./playerBotOverrideRuntime").isOn()) return; repairNavigation().catch(() => {}); }, pendingNavigationCheckMs());
+  if (navigationRepairTimer.unref) navigationRepairTimer.unref();
+}
 
 
 async function releaseStalledRouteDurable(task) {
@@ -1807,7 +1930,7 @@ function formatAutonomyStatus(options = {}) {
 
   const allRoster = bots.map((bot) => {
     const characterID = Number(bot.characterID) || 0;
-    const character = characterState.getCharacterRecord(characterID) || {};
+    const character = readCharacterRecord(characterID, characterState);
     const corporationID = Number(character.corporationID || bot.corporationID) || 0;
     if (!corporationByID.has(corporationID)) {
       corporationByID.set(corporationID, corporationID ? corporations.getCorporationRecord(corporationID) || {} : {});
@@ -1977,11 +2100,16 @@ module.exports = {
       throw new TypeError("playerbot autonomy requires a durable scheduler");
     }
     durableScheduler = scheduler;
+    startNavigationRepair();
   },
   getBoundDurableScheduler() {
     return durableScheduler;
   },
+  schedulingHealth: () => ({ overload: { ...overloadStats }, lastNavigationRepair }),
+  repairNavigation,
+  _testingOverload: { withOverloadRetry, isOverloaded },
   unbindDurableScheduler(scheduler) {
     if (durableScheduler === scheduler) durableScheduler = null;
+    if (!durableScheduler && navigationRepairTimer) { clearInterval(navigationRepairTimer); navigationRepairTimer = null; }
   },
 };

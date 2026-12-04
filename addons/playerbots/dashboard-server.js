@@ -677,7 +677,8 @@ function createDashboardServer(options = {}) {
           method: isWrite ? "POST" : "GET",
           headers: { accept: "application/json", "content-type": "application/json" },
           body: isWrite ? JSON.stringify(body || {}) : undefined,
-          signal: timeoutSignal(isTest ? 12_000 : 5_000),
+          // /api/brain-test probes an LLM endpoint whose server-side timeout is 60s.
+          signal: timeoutSignal(isTest ? 65_000 : 5_000),
         });
         const payload = Buffer.from(await upstream.arrayBuffer());
         if (payload.length > MAX_PROXY_BYTES) throw new Error("too large");
@@ -686,6 +687,13 @@ function createDashboardServer(options = {}) {
         send(response, 200, "application/json; charset=utf-8", JSON.stringify({ configured: true, reachable: false, error: String(error && error.message || error).slice(0, 160) }));
       }
       return;
+    }
+    if (url.pathname === "/api/industry-catalog") {
+      if (request.method !== "GET") {
+        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
+        return;
+      }
+      return proxyApi(response, "/v1/dashboard/industry-catalog");
     }
     if (url.pathname === "/api/war-economy") {
       if (request.method !== "GET") {

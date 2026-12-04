@@ -90,7 +90,8 @@ function retargetWeapons(bot, attached, modules, targetID) {
 }
 
 // Out of ammunition: nothing loaded, nothing in the hold for the guns, no
-// drones. Reloading (a charge in the hold) is only a pause.
+// drones in space or in the bay. Reloading (a charge in the hold) is only a
+// pause.
 function isDry(bot, attached, profile, modules) {
   if (!profile || !profile.weapons.length && !modules.length) return false;
   const weapons = modules.filter((item) => deps.fitting().typeHasEffectName(positive(item.typeID), "turretFitted") ||
@@ -102,7 +103,14 @@ function isDry(bot, attached, profile, modules) {
   if (loaded) return false;
   const inHold = weapons.some((item) => deps.ranges().ammoOptions(bot, positive(attached.entity.itemID), item).length > 0);
   if (inHold) return false;
-  return deps.combat().getControlledDrones(attached.scene, attached.entity.itemID).length === 0;
+  if (deps.combat().getControlledDrones(attached.scene, attached.entity.itemID).length > 0) return false;
+  // Drones still in the bay count: the ship fights on with them.
+  try {
+    const store = require("../inventory/itemStore");
+    const bay = store.listCharacterItems(positive(bot.characterID), { locationID: positive(attached.entity.itemID), flagID: store.ITEM_FLAGS.DRONE_BAY }) || [];
+    if (bay.length > 0) return false;
+  } catch (_) { /* no bay to read */ }
+  return true;
 }
 
 // One rule for staying, whether the bot started the fight or was shot at:
@@ -115,7 +123,12 @@ function stayVerdict(bot, attached) {
     const tankLayer = Number(fit.armorHP) > Number(fit.shieldCapacity) * 1.2 ? "armor" : "shield";
     const drones = deps.combat().getControlledDrones(attached.scene, attached.entity.itemID);
     const id = positive(bot.characterID);
-    const verdict = require("./playerBotEngagementPolicy").decide({ state, fit, tankLayer, engaged: true, deployed: drones.length },
+    const guns = fittedModules(bot, attached.entity.itemID).filter((item) => {
+      const fitting = deps.fitting();
+      return fitting.isEffectivelyOnlineModule(item) &&
+        (fitting.typeHasEffectName(positive(item.typeID), "turretFitted") || fitting.typeHasEffectName(positive(item.typeID), "launcherFitted"));
+    }).length;
+    const verdict = require("./playerBotEngagementPolicy").decide({ state, fit, tankLayer, engaged: true, deployed: drones.length, guns },
       stayMemory.get(id), Date.now());
     stayMemory.set(id, verdict.memory);
     if (stayMemory.size > 10_000) stayMemory.delete(stayMemory.keys().next().value);
@@ -373,11 +386,35 @@ function stepInterval(bot, scene) {
   return busyServer(scene) ? LOADED_STEP_MS : STEP_EVERY_MS;
 }
 
+// One line per pilot every 10 minutes while it fights: what it has, what it
+// did and why it stopped, so a log export shows why a pilot is not shooting.
+const DIAG_EVERY_MS = 10 * 60_000;
+const diagAt = new Map(); // botID -> ms
+function diagnose(bot, attached, modules, result) {
+  const id = positive(bot && bot.characterID);
+  const now = Date.now();
+  if (!id || now - Number(diagAt.get(id) || 0) < DIAG_EVERY_MS) return;
+  diagAt.set(id, now);
+  if (diagAt.size > 2_000) diagAt.delete(diagAt.keys().next().value);
+  try {
+    const fitting = deps.fitting();
+    const weapons = modules.filter((item) => fitting.typeHasEffectName(positive(item.typeID), "turretFitted") ||
+      fitting.typeHasEffectName(positive(item.typeID), "launcherFitted"));
+    const online = weapons.filter((item) => fitting.isEffectivelyOnlineModule(item));
+    const loaded = online.filter((item) => {
+      try { return Boolean(fitting.getLoadedChargeByFlag(id, positive(attached.entity.itemID), item.flagID)); } catch (_) { return false; }
+    });
+    require("../../utils/logger").info(`[PlayerBots] Combat step char=${id} ship=${typeName(attached.entity.typeID) || attached.entity.typeID} ` +
+      `role=${result.role || "?"} guns=${weapons.length} online=${online.length} loaded=${loaded.length} fired=${Number(result.fired) || 0} ` +
+      `drones=${Number(result.drones) || 0}${result.withdraw ? ` withdraw=${result.withdraw}` : ""}${result.pursuit ? ` pursuit=${result.pursuit}` : ""}.`);
+  } catch (_) { /* diagnostics only */ }
+}
+
 // ---------------------------------------------------------------- the step
 
 // Returns { handled, role } — handled false means the caller's own (drone)
 // routine should act.
-function step(bot, targetEntityID, options = {}) {
+function stepInner(bot, targetEntityID, options = {}) {
   const targetID = positive(targetEntityID);
   if (!bot || !targetID) return { handled: false };
   const key = `${bot.characterID}:${targetID}`;
@@ -385,13 +422,20 @@ function step(bot, targetEntityID, options = {}) {
   try { attached = deps.space().getActorSpace(bot); } catch (_) { return { handled: false }; }
   if (!attached || !attached.entity || !attached.session || !attached.scene) return { handled: false };
   const every = stepInterval(bot, attached.scene);
-  if (!options.force && Date.now() - Number(lastStep.get(key) || 0) < every) return { handled: true, throttled: true };
+  if (!options.force && Date.now() - Number(lastStep.get(key) || 0) < every) {
+    let tacticalAiOn = false;
+    try { tacticalAiOn = require("./playerBotFitDoctrines").isEnabled() === true; } catch (_) { tacticalAiOn = false; }
+    if (tacticalAiOn) return { handled: false, throttled: true };
+    return { handled: true, throttled: true };
+  }
   lastStep.set(key, Date.now());
   if (lastStep.size > 20_000) lastStep.clear();
   const target = attached.scene.getEntityByID(targetID);
   if (!target) return { handled: false };
   try {
     if (outOfSight(bot, attached, target)) return { handled: true, outOfSight: true };
+    // Offline guns and tackle cannot fire: bring them online first.
+    try { require("./playerBotModuleOnlineRuntime").ensureShipModulesOnline(bot, attached.session, attached.entity.itemID); } catch (_) { /* skipped while offline */ }
     let profile = deps.ranges().profile(bot, attached.entity.itemID, attached.entity);
     const modules = fittedModules(bot, attached.entity.itemID);
     const role = roleOf(bot, attached.entity.itemID, profile);
@@ -439,7 +483,8 @@ function step(bot, targetEntityID, options = {}) {
     let fired = 0;
     const onlyMissiles = profile && profile.weapons.length && profile.weapons.every((weapon) => weapon.missile);
     if (!onlyMissiles || missileWillReach(attached, target, profile, distance)) {
-      try { fired = deps.fleet()._combatKit.fireWeapons(bot, attached, targetID); } catch (_) { fired = 0; }
+      const combatMode = options.mode || (target && target.session ? "war" : "security");
+      try { fired = deps.fleet()._combatKit.fireWeapons(bot, attached, targetID, combatMode); } catch (_) { fired = 0; }
     }
     if (fired && profile) noteIncoming(targetID, positive(bot.characterID), profile.weapons.reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0));
     let drones = deps.combat().getControlledCombatDrones(attached.scene, attached.entity.itemID);
@@ -459,6 +504,18 @@ function step(bot, targetEntityID, options = {}) {
   } catch (_) {
     return { handled: false };
   }
+}
+
+function step(bot, targetEntityID, options = {}) {
+  const result = stepInner(bot, targetEntityID, options);
+  if (result && !result.throttled && !result.outOfSight && result.role &&
+      Date.now() - Number(diagAt.get(positive(bot && bot.characterID)) || 0) >= DIAG_EVERY_MS) {
+    try {
+      const attached = deps.space().getActorSpace(bot);
+      if (attached && attached.entity) diagnose(bot, attached, fittedModules(bot, attached.entity.itemID), result);
+    } catch (_) { /* diagnostics only */ }
+  }
+  return result;
 }
 
 // Target order for a group of hostiles: logistics first, then tackle, then
@@ -481,5 +538,5 @@ module.exports = {
   incomingDps,
   isDoomed,
   maneuver,
-  _testing: { missileWillReach, stepInterval, fastSlots, incoming, classify, orbitFor, priority, deps, oosFights, isDry, maneuver, reset() { lastStep.clear(); roles.clear(); oosFights.clear(); stayMemory.clear(); } },
+  _testing: { missileWillReach, stepInterval, fastSlots, incoming, classify, orbitFor, priority, deps, oosFights, isDry, maneuver, reset() { diagAt.clear(); lastStep.clear(); roles.clear(); oosFights.clear(); stayMemory.clear(); } },
 };

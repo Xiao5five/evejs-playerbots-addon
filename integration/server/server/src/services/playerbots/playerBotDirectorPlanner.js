@@ -10,17 +10,26 @@
 //   goes next, round robin.
 // - Retry: 90 s after a failure or "nothing fits", doubling for a bot that
 //   keeps failing, at most 30 min.
+// - Near a player: tried first, again within 90 s however often it failed,
+//   and a few a tick even when the working cap is full.
 // - Load: the working cap follows the server's tick lag, up to the Work
 //   slots setting.
 
-const FILL_SECONDS = 15 * 60;
-const MIN_PER_TICK = 5;
+// Every idle pilot is tried within 10 minutes; a batch of at least 10 spreads
+// the pass's fixed cost (roster indexes, capacity, about half a second).
+const FILL_SECONDS = 10 * 60;
+const MIN_PER_TICK = 10;
 // Up to 1,440 jobs a minute (25,000 pilots within the 15-minute fill); a slow
 // last batch halves the next one.
 const MAX_PER_TICK = 120;
 const BASE_RETRY_MS = 90_000;
 const MAX_RETRY_MS = 30 * 60_000;
 const SKIP_RETRY_MS = 30_000;
+// A pilot where a player can see it is tried again within a minute and a
+// half however often it has failed, and up to NEAR_OVER_CAP of them a tick
+// are tried even when the working cap is full: none should look dead.
+const NEAR_RETRY_MS = 90_000;
+const NEAR_OVER_CAP = 10;
 // The cap moves once every CAP_EVERY ticks (30 s) on tick lag alone: process
 // CPU counts every core and sat above any fixed line, so the cap fell to its
 // floor and stayed there.
@@ -93,18 +102,37 @@ function createPlanner(options = {}) {
     }
     // Bots that went to work (or left the roster) start fresh next time.
     for (const [id, row] of bots) {
-      if (!idleIDs.has(id)) { row.idleSince = 0; if (!inFlight.has(id)) row.failures = 0; }
+      if (!idleIDs.has(id)) {
+        row.idleSince = 0;
+        if (!inFlight.has(id)) {
+          row.failures = 0;
+          if (bots.size > 30_000 && row.nextTryAt <= now && now - row.lastTriedAt > 600_000) {
+            bots.delete(id);
+            urgent.delete(id);
+          }
+        }
+      }
     }
+    if (urgent.size > 30_000) urgent.clear();
     for (const [id, at] of inFlight) if (now - at > 120_000) inFlight.delete(id);
+    for (const bot of idle) {
+      const id = positive(bot.id);
+      if (!id) continue;
+      const row = entry(id);
+      row.near = bot.near === true;
+      // Arrived near a player while backing off: the wait shrinks to the near limit.
+      if (row.near && row.nextTryAt - now > NEAR_RETRY_MS) row.nextTryAt = now + NEAR_RETRY_MS;
+    }
     const ready = idle.filter((bot) => {
       const id = positive(bot.id);
       return id && !inFlight.has(id) && entry(id).nextTryAt <= now;
     });
+    const nearReady = ready.reduce((count, bot) => count + Number(bot.near === true), 0);
     // The cap bounds running work. Sessions are bounded separately (Max
     // online); working pilots out of sight hold none between steps.
     const headroom = Math.max(0, limit - positive(snapshot.working));
     const pace = Math.ceil(ready.length / (FILL_SECONDS / tickSeconds));
-    let perTick = Math.min(headroom, ready.length, MAX_PER_TICK, Math.max(MIN_PER_TICK, pace));
+    let perTick = Math.min(Math.max(headroom, Math.min(nearReady, NEAR_OVER_CAP)), ready.length, MAX_PER_TICK, Math.max(MIN_PER_TICK, pace));
     // A busy server (tick lag over the limit) halves the next batch, down to
     // MIN_PER_TICK. A batch's wall time is mostly waiting (saves, travel
     // plans), which costs the server nothing, so it only trims a batch that
@@ -123,6 +151,12 @@ function createPlanner(options = {}) {
       const id = positive(bot.id);
       if (urgent.has(id) && chosen.length < perTick) { chosen.push(id); taken.add(id); urgent.delete(id); }
     }
+    // Idle pilots where a player can see them go next: a pilot sitting docked
+    // near a player is the one that looks dead.
+    for (const bot of ready) {
+      const id = positive(bot.id);
+      if (bot.near === true && !taken.has(id) && chosen.length < perTick) { chosen.push(id); taken.add(id); }
+    }
     // Even mix: queue per specialty, longest idle first.
     const queues = new Map();
     for (const bot of ready) {
@@ -133,7 +167,13 @@ function createPlanner(options = {}) {
       queues.get(key).push(id);
     }
     for (const list of queues.values()) {
-      list.sort((a, b) => (entry(a).lastTriedAt - entry(b).lastTriedAt) || (entry(a).idleSince - entry(b).idleSince) || (random() - 0.5));
+      for (let i = list.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(random() * (i + 1));
+        const tmp = list[i];
+        list[i] = list[j];
+        list[j] = tmp;
+      }
+      list.sort((a, b) => (entry(a).lastTriedAt - entry(b).lastTriedAt) || (entry(a).idleSince - entry(b).idleSince));
     }
     const rosterBySpecialty = snapshot.rosterBySpecialty || {};
     const working = { ...(snapshot.workingBySpecialty || {}) };
@@ -190,7 +230,7 @@ function createPlanner(options = {}) {
         row.nextTryAt = now + SKIP_RETRY_MS;
       } else {
         row.failures += 1;
-        const delay = Math.min(MAX_RETRY_MS, BASE_RETRY_MS * 2 ** (row.failures - 1));
+        const delay = Math.min(row.near ? NEAR_RETRY_MS : MAX_RETRY_MS, BASE_RETRY_MS * 2 ** (row.failures - 1));
         row.nextTryAt = now + Math.round(delay * (0.85 + random() * 0.3));
       }
       history.push({ at: now, outcome: String(result.outcome || "skipped"), kind: String(result.kind || ""), reason: String(result.reason || "").slice(0, 120) });

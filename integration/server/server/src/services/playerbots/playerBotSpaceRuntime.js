@@ -1,6 +1,15 @@
 "use strict";
 
-const { getCharacterRecord, readSharedCharacterRecord, getActiveShipRecord } = require("../character/characterState");
+const characterState = require("../character/characterState");
+const { getActiveShipRecord } = characterState;
+function readCharacterRecord(characterID) {
+  const reader = characterState.peekCharacterRecord || characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
+  return typeof reader === "function" ? reader(characterID) : null;
+}
+function readNormalizedCharacterRecord(characterID) {
+  const reader = characterState.readSharedCharacterRecord || characterState.peekCharacterRecord || characterState.getCharacterRecord;
+  return typeof reader === "function" ? reader(characterID) : null;
+}
 const playerBots = require("./playerBotRuntime");
 const spaceRuntime = require("../../space/runtime");
 const worldData = require("../../space/worldData");
@@ -435,7 +444,7 @@ function syncActorSession(session, character, fallbackCharacterID = 0) {
 function getActorSession(bot) {
   const characterID = normalizePositiveID(bot && bot.characterID);
   if (!characterID) throw new Error("PLAYERBOT_CHARACTER_ID_REQUIRED");
-  const character = readSharedCharacterRecord(characterID);
+  const character = readNormalizedCharacterRecord(characterID);
   if (!character) throw new Error(`PLAYERBOT_CHARACTER_NOT_FOUND:${characterID}`);
   let session = actorSessions.get(characterID);
   if (!session) {
@@ -597,7 +606,38 @@ function systemActorCapacityError(bot, systemID, options = {}) {
   return error;
 }
 
+function overrideOn() {
+  try { return require("./playerBotOverrideRuntime").isOn(); } catch (_) { return false; }
+}
+
+// The player override takes every bot out of space and off the session list,
+// a slice at a time, so their systems unload and nothing of theirs ticks.
+let overrideParking = false;
+function parkAllForOverride() {
+  if (overrideParking) return;
+  overrideParking = true;
+  const ids = [...actorSessions.keys()];
+  let index = 0;
+  let parked = 0;
+  const slice = () => {
+    const endsAt = Date.now() + 8;
+    while (index < ids.length && Date.now() < endsAt) {
+      try { if (releaseActor(ids[index])) parked += 1; } catch (_) { /* next pilot */ }
+      index += 1;
+    }
+    if (index < ids.length && overrideOn()) { setTimeout(slice, 25); return; }
+    overrideParking = false;
+    log.warn(`[PlayerBots] Player override: ${parked} bot session(s) taken offline.`);
+  };
+  slice();
+}
+
 function ensureActorInSpace(bot, options = {}) {
+  if (overrideOn()) {
+    const held = new Error("Player override is on; bots stay out of space until it is switched off.");
+    held.code = "PLAYERBOT_SYSTEM_CAPACITY";
+    throw held;
+  }
   const session = getActorSession(bot);
   if (session._space) {
     const scene = spaceRuntime.getSceneForSession(session);
@@ -610,7 +650,7 @@ function ensureActorInSpace(bot, options = {}) {
   if (isDockedSession(session)) {
     throw new Error("PLAYERBOT_DOCKED_USE_UNDOCK");
   }
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const ship = getActiveShipRecord(bot.characterID);
   const systemID = normalizePositiveID(character.solarSystemID);
   if (!ship || !systemID) throw new Error("PLAYERBOT_SPACE_SHIP_UNAVAILABLE");
@@ -735,7 +775,7 @@ function getHumanConnectedCorporationIDs() {
     const characterID = normalizePositiveID(session.characterID || session.charID || session.charid);
     if (!characterID) continue;
     const corporationID = normalizePositiveID(session.corporationID || session.corpid ||
-      readSharedCharacterRecord(characterID)?.corporationID);
+      readCharacterRecord(characterID)?.corporationID);
     if (corporationID) corporationIDs.add(corporationID);
   }
   return corporationIDs;
@@ -851,7 +891,7 @@ function playerAreaBots(bots) {
   if (!watched.size) return { own, ring };
   const playerSystems = playerSystemIDs();
   for (const bot of bots) {
-    const systemID = normalizePositiveID((getCharacterRecord(bot.characterID) || {}).solarSystemID);
+    const systemID = normalizePositiveID((readCharacterRecord(bot.characterID) || {}).solarSystemID);
     if (!watched.has(systemID)) continue;
     (playerSystems.has(systemID) ? own : ring).push(Number(bot.characterID));
   }
@@ -906,7 +946,8 @@ function nextBotConnectionAtMs(characterID, bots = playerBots.listBots(), nowMs 
 }
 
 function reconcileActorConnections(options = {}) {
-  if (!started) {
+  if (!started || overrideOn()) {
+    if (started && actorSessions.size) parkAllForOverride();
     return { selected: 0, connected: getConnectedBotCharacterIDs().size, detached: 0, attached: 0, plan: null };
   }
   const bots = Array.isArray(options.bots) ? options.bots : playerBots.listBots();
@@ -1031,7 +1072,7 @@ function ensureCorporationBotsConnected(corporationID) {
 let corporationReconcile = null;
 
 function reconcileConnectedCorporations() {
-  if (!started || startupConnection) return Promise.resolve([]);
+  if (!started || startupConnection || overrideOn()) return Promise.resolve([]);
   if (corporationReconcile) return corporationReconcile;
   const run = (async () => {
     require("./playerBotDirectorRuntime").enforceConcurrentWorkLimit({ skipUpgradeMarketPlanning: true });
@@ -1083,7 +1124,7 @@ function undock(bot, options = {}) {
       data: attached,
     };
   }
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const capacityError = systemActorCapacityError(bot, character.solarSystemID, options);
   if (capacityError) {
     return { success: false, capacityQueued: true, message: capacityError.message };
@@ -1221,7 +1262,7 @@ function dock(bot, stationID) {
     }
     const BeyonceService = require("../ship/beyonceService");
     new BeyonceService().Handle_CmdDock([numericStationID], session);
-    const character = getCharacterRecord(bot.characterID) || {};
+    const character = readCharacterRecord(bot.characterID) || {};
     const docked = normalizePositiveID(character.stationID) === numericStationID ||
       normalizePositiveID(character.structureID) === numericStationID;
     log.info(
@@ -1354,7 +1395,7 @@ function previewSystemRoute(bot, destinationSystemID) {
   if (!destinationID || !worldData.getSolarSystemByID(destinationID)) {
     return { success: false, message: "Destination system ID does not exist." };
   }
-  const character = getCharacterRecord(bot && bot.characterID) || {};
+  const character = readCharacterRecord(bot && bot.characterID) || {};
   const session = getActorSession(bot);
   const currentSystemID = normalizePositiveID(session.solarsystemid || character.solarSystemID);
   const route = findStargateRoute(currentSystemID, destinationID);
@@ -1698,6 +1739,15 @@ async function mineNearestAsteroid(bot, miningModules, approachMeters, marketSta
   if (!Array.isArray(miningModules) || miningModules.length === 0) {
     return { success: false, message: "No fitted online mining lasers are available on the active ship." };
   }
+  // Offline lasers are brought online first (playerBotModuleOnlineRuntime);
+  // when none will come online the miner goes home to refit instead of
+  // firing lasers the server refuses.
+  const lasers = require("./playerBotModuleOnlineRuntime").ensureOnline(bot, session, entity.itemID, miningModules, { what: "Mining laser" });
+  if (!lasers.online.length) {
+    const reason = (lasers.offline[0] && lasers.offline[0].reason) || "offline";
+    return { success: false, needsRefit: true, message: `The mining lasers are offline (${reason}); returning to dock to refit.` };
+  }
+  miningModules = lasers.online;
   const active = entity.activeModuleEffects instanceof Map ? entity.activeModuleEffects : new Map();
   const busyModules = miningModules.filter((module) => active.has(Number(module.itemID)));
   const matchesOre = entry => entry?.state?.yieldKind === "ore" &&
@@ -1887,7 +1937,7 @@ function lockTarget(bot, targetID) {
 }
 
 function getBotLocation(bot) {
-  const character = getCharacterRecord(bot && bot.characterID) || {};
+  const character = readCharacterRecord(bot && bot.characterID) || {};
   const session = actorSessions.get(normalizePositiveID(bot && bot.characterID));
   if (session && session._space && spaceRuntime.getSceneForSession(session)) {
     return `in space (${session.solarsystemid})`;
@@ -1903,7 +1953,7 @@ function getBotLocation(bot) {
 // never creates a session or registers a bot as present just to display it.
 function getBotPresenceInfo(bot, characterRecord = null) {
   const characterID = normalizePositiveID(bot && bot.characterID);
-  const character = characterRecord || (characterID ? getCharacterRecord(characterID) || {} : {});
+  const character = characterRecord || (characterID ? readCharacterRecord(characterID) || {} : {});
   const session = characterID ? actorSessions.get(characterID) || null : null;
   const scene = session && session._space ? spaceRuntime.getSceneForSession(session) : null;
   const entity = scene && session ? scene.getShipEntityForSession(session) : null;
@@ -2052,6 +2102,7 @@ let arrivalReconcile = null;
 let lastWatchedKey = "";
 function checkArrivals() {
   if (!started || !directorProcessOwnsWork()) return;
+  if (overrideOn()) { if (actorSessions.size) parkAllForOverride(); return; }
   try {
     // Re-split the work only when the watched area changed (or the cache ran
     // out): it reads every running job.
@@ -2096,10 +2147,18 @@ function start() {
   if (typeof arrivalTimer.unref === "function") arrivalTimer.unref();
   try { require("./playerBotProfilerRuntime").startWatch(); } catch (_) { /* profiling is optional */ }
   try { require("./playerBotPerfLogRuntime").start(); } catch (_) { /* the record is optional */ }
+  try { require("./playerBotCorpMixRuntime").start(); } catch (_) { /* corporations stay as they are */ }
+  try { require("./playerBotHqStewardRuntime").start(); } catch (_) { /* no HQ stewards */ }
+  try { require("./playerBotCorpSkinsRuntime").start(); } catch (_) { /* ships stay plain */ }
+  try { require("./playerBotMoonMiningRuntime").start(); } catch (_) { /* refineries stay idle */ }
+  try { require("./playerBotMemoryKeeper").start(); } catch (_) { /* caches stay as they are */ }
+  try { require("./playerBotHiringRuntime").start(); } catch (_) { /* nobody is hired */ }
+  try { require("./playerBotTradeDealsRuntime").start(); } catch (_) { /* no trade deals */ }
   require("./playerBotPortraitRuntime").startPortraitRepair(playerBots.listBotProfiles());
   const bots = playerBots.listBots();
   const capacity = require("./playerBotDirectorRuntime").enforceConcurrentWorkLimit();
   localPresenceTimer = setInterval(() => {
+    if (overrideOn()) return;
     syncLocalPresence();
     syncScopedChannelPresence();
   }, LOCAL_PRESENCE_INTERVAL_MS);
@@ -2245,6 +2304,7 @@ module.exports = {
   describeError,
   dock,
   detachBotActorFromSpace,
+  parkAllForOverride,
   approach,
   advanceSystemRoute,
   findStargateRoute,

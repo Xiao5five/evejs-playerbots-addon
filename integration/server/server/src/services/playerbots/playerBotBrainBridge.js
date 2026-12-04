@@ -29,7 +29,7 @@ const SNAPSHOT_MS = 30_000;
 // line. A request itself never times out before the brain's own budget.
 const LINE_WAIT_MS = () => Math.max(250, Number(process.env.EVEJS_PLAYER_BOTS_BRAIN_CHAT_WAIT_MS) || 30_000);
 const REQUEST_TIMEOUT_MS = 20_000;
-const POLL_MS = 2_000;
+const POLL_MS = 750;
 const LOCAL_LOG = 8;
 const MAX_BATCH = 64;
 
@@ -50,6 +50,7 @@ const state = {
   corpPriorities: new Map(), // corporationID -> { priorityIDs, until }
   listening: false,
   lastReplyBySystem: new Map(),
+  lastPlayerChatBySystem: new Map(), // systemID -> ms a player last spoke in local
   lastKillID: null,
   lastKillPollAt: 0,
   lastPmByRoom: new Map(),
@@ -121,6 +122,46 @@ function listen() {
   } catch (_) { state.listening = false; }
 }
 
+// A player asked to be called something: every bot uses it from now on, and
+// the brain remembers it.
+function notePlayerName(authorID, message, authorName = "") {
+  let result = null;
+  try { result = require("./playerBotPlayerNamesRuntime").noteMessage(authorID, message); } catch (_) { result = null; }
+  if (result && result.changed) {
+    state.stats.names = (state.stats.names || 0) + 1;
+    noteEvent("player-name", { playerCharacterID: positive(authorID), characterName: String(authorName || ""), name: result.name });
+  }
+  return result;
+}
+
+// Whether a message calls a bot by name. The full name anywhere; a first or
+// last name when the message addresses it (at the start, after "@" or a
+// greeting, or followed by a comma or question mark), or anywhere when it is
+// a rare word of 5+ letters. Short common words ("Sun", "Fly", "Iron") in a
+// sentence no longer count.
+const COMMON_WORDS = new Set(["about", "after", "again", "black", "blood", "brave", "dark", "doing", "earth", "fight", "first", "going",
+  "great", "green", "heavy", "hello", "honor", "iron", "light", "local", "money", "never", "night", "north", "other", "power", "quick",
+  "right", "river", "rock", "salt", "shadow", "ships", "silver", "south", "star", "stars", "steel", "stone", "storm", "sweet", "there",
+  "thing", "think", "thunder", "today", "under", "water", "where", "white", "winter", "wolf", "world", "young", "safe", "gate", "home",
+  "hunter", "miner", "mining", "pilot", "space", "trade", "trader", "venture", "victory", "wind", "fire", "frost", "gold", "rose", "hope"]);
+function namesBot(bot, folded, fold) {
+  const full = fold(bot.characterName);
+  if (full.length >= 3 && folded.includes(full)) return true;
+  for (const part of full.split(/[^a-z0-9]+/).filter((piece) => piece.length >= 3)) {
+    const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const addressed = new RegExp(`(^|@|\\b(?:hey|hi|hello|yo|ty|thanks|thx|o7|o/|sup|oi)\\s+)${escaped}\\b|\\b${escaped}\\s*[,:?]`);
+    if (addressed.test(folded)) return true;
+    if (part.length >= 5 && !COMMON_WORDS.has(part) && new RegExp(`\\b${escaped}\\b`).test(folded)) return true;
+  }
+  return false;
+}
+
+function readCharacterRecord(characterID) {
+  const chars = require("../character/characterState");
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(characterID) : null) || {};
+}
+
 function onLocalMessage(event) {
   state.stats.rawLocal += 1;
   const authorID = positive(event && event.authorCharacterID || event && event.entry && event.entry.characterID);
@@ -129,13 +170,13 @@ function onLocalMessage(event) {
   const roomSystem = positive((/_(\d+)$/.exec(String(event && event.roomName || "")) || [])[1]);
   let systemID = positive(event && event.solarSystemID) || roomSystem;
   if (!systemID && authorID) {
-    try { systemID = positive((require("../character/characterState").getCharacterRecord(authorID) || {}).solarSystemID); } catch (_) { systemID = 0; }
+    try { systemID = positive(readCharacterRecord(authorID).solarSystemID); } catch (_) { systemID = 0; }
   }
   state.stats.lastLocal = `${String(event && event.roomName || "?")} sys ${systemID} author ${authorID}`;
   if (!authorID || !systemID) return;
   // The system's recent local (players and bots), for the model's context.
   let authorName = String(event.entry && (event.entry.characterName || event.entry.name) || "");
-  if (!authorName) { try { authorName = String((require("../character/characterState").getCharacterRecord(authorID) || {}).characterName || authorID); } catch (_) { authorName = String(authorID); } }
+  if (!authorName) { try { authorName = String(readCharacterRecord(authorID).characterName || authorID); } catch (_) { authorName = String(authorID); } }
   const log = state.localLog.get(systemID) || [];
   log.push({ from: authorName, text: String(event.message || "").slice(0, 200) });
   while (log.length > LOCAL_LOG) log.shift();
@@ -144,6 +185,15 @@ function onLocalMessage(event) {
   const bots = require("./playerBotRuntime");
   if (bots.getBotByCharacterID(authorID)) return; // bots do not answer bots here
   state.stats.heard += 1;
+  state.lastPlayerChatBySystem.set(systemID, Date.now());
+  if (state.lastPlayerChatBySystem.size > 2_000) state.lastPlayerChatBySystem.delete(state.lastPlayerChatBySystem.keys().next().value);
+  notePlayerName(authorID, event.message, authorName);
+  // A call for security ("security", "under attack") brings the player's
+  // corporation's security pilots (playerBotSecurityCallRuntime).
+  try {
+    const call = require("./playerBotSecurityCallRuntime").onPlayerMessage({ authorCharacterID: authorID, message: event.message, systemID, botsInSystem, local: log.slice(0, -1) });
+    if (call && call.answered) { state.lastReplyBySystem.set(systemID, Date.now()); return; }
+  } catch (_) { /* answered as ordinary chat below */ }
   const candidates = botsInSystem(systemID);
   if (!candidates.length) { state.stats.noBots = (state.stats.noBots || 0) + 1; return; }
   const local = log.slice(0, -1);
@@ -153,11 +203,7 @@ function onLocalMessage(event) {
   // (accents folded: "Bjornsson" matches "Bjørnsson").
   const fold = (value) => String(value || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/ø/g, "o").replace(/æ/g, "ae");
   const folded = fold(text);
-  const words = new Set(folded.split(/[^a-z0-9]+/).filter(Boolean));
-  const named = text.length >= 3 && (candidates.find((bot) => {
-    const name = fold(bot.characterName);
-    return name.length >= 3 && folded.includes(name);
-  }) || candidates.find((bot) => fold(bot.characterName).split(/[^a-z0-9]+/).some((part) => part.length >= 3 && words.has(part))));
+  const named = text.length >= 3 && candidates.find((bot) => namesBot(bot, folded, fold));
   if (named) {
     state.stats.named = (state.stats.named || 0) + 1;
     require("./playerBotChatRuntime").onMentioned(named, { authorCharacterID: authorID, message: event.message, local }).catch(() => {});
@@ -166,6 +212,7 @@ function onLocalMessage(event) {
   if (Date.now() - Number(state.lastReplyBySystem.get(systemID) || 0) < REPLY_EVERY_MS) { state.stats.throttled = (state.stats.throttled || 0) + 1; return; }
   state.stats.replies = (state.stats.replies || 0) + 1;
   state.lastReplyBySystem.set(systemID, Date.now());
+  if (state.lastReplyBySystem.size > 5_000) state.lastReplyBySystem.delete(state.lastReplyBySystem.keys().next().value);
   const bot = candidates[Math.floor(Math.random() * candidates.length)];
   require("./playerBotChatRuntime")._testing.said.delete(positive(bot.characterID));
   require("./playerBotChatRuntime").onPlayerLocal(bot, { authorCharacterID: authorID, message: event.message, local }).catch(() => {});
@@ -181,8 +228,9 @@ function botsInSystem(systemID) {
     const characters = require("../character/characterState");
     const roster = typeof bots.getPlanningRoster === "function" ? bots.getPlanningRoster() : bots.listBots();
     const bySystem = new Map();
+    const readChar = characters.peekCharacterRecord || characters.readSharedCharacterRecord || characters.getCharacterRecord;
     for (const bot of roster) {
-      const where = positive((characters.getCharacterRecord(positive(bot.characterID)) || {}).solarSystemID);
+      const where = positive(((typeof readChar === "function" ? readChar(positive(bot.characterID)) : null) || {}).solarSystemID);
       if (!where) continue;
       if (!bySystem.has(where)) bySystem.set(where, []);
       bySystem.get(where).push(bot);
@@ -196,6 +244,17 @@ function botsInSystem(systemID) {
 function onChannelMessage(event) {
   state.stats.rawChannel += 1;
   const roomName = String(event && event.roomName || "");
+  // Corp chat: a player's call for security is answered there too.
+  if (/^corp_\d+$/i.test(roomName)) {
+    try {
+      const entry = event.entry || event.record || {};
+      const authorID = positive(entry.characterID || entry.authorCharacterID || entry.senderID);
+      if (authorID && !require("./playerBotRuntime").getBotByCharacterID(authorID)) {
+        require("./playerBotSecurityCallRuntime").onPlayerMessage({ authorCharacterID: authorID, message: entry.message, botsInSystem });
+      }
+    } catch (_) { /* corp chat carries on */ }
+    return;
+  }
   const match = /^private_(\d+)_(\d+)$/i.exec(roomName);
   if (!match) return;
   const entry = event.entry || event.record || {};
@@ -203,11 +262,13 @@ function onChannelMessage(event) {
   const bots = require("./playerBotRuntime");
   if (!authorID || bots.getBotByCharacterID(authorID)) return;
   state.stats.pms += 1;
+  notePlayerName(authorID, entry.message, entry.characterName || entry.name || "");
   const otherID = positive(match[1]) === authorID ? positive(match[2]) : positive(match[1]);
   const bot = bots.getBotByCharacterID(otherID);
   if (!bot) return;
   if (Date.now() - Number(state.lastPmByRoom.get(roomName) || 0) < PM_EVERY_MS) return;
   state.lastPmByRoom.set(roomName, Date.now());
+  if (state.lastPmByRoom.size > 5_000) state.lastPmByRoom.delete(state.lastPmByRoom.keys().next().value);
   require("./playerBotChatRuntime").onPrivateMessage(bot, { authorCharacterID: authorID, message: entry.message, roomName }).catch(() => {});
 }
 
@@ -225,7 +286,7 @@ function pollKillmails(now = Date.now()) {
   const from = Math.max(state.lastKillID + 1, highest - 499);
   state.lastKillID = highest;
   const bots = require("./playerBotRuntime");
-  const names = (id) => { try { return String((require("../character/characterState").getCharacterRecord(id) || {}).characterName || ""); } catch (_) { return ""; } };
+  const names = (id) => { try { return String(readCharacterRecord(id).characterName || ""); } catch (_) { return ""; } };
   for (let killID = from; killID <= highest; killID += 1) {
     let record;
     try { record = killmails.getKillmailRecord(killID); } catch (_) { record = null; }
@@ -249,6 +310,7 @@ function pollKillmails(now = Date.now()) {
       // A pod kill right after the ship loss is one loss, not two.
       const recent = now - Number(state.lastLossByBot.get(victimID) || 0) < 120_000;
       state.lastLossByBot.set(victimID, now);
+      if (state.lastLossByBot.size > 5_000) state.lastLossByBot.delete(state.lastLossByBot.keys().next().value);
       try { require("./playerBotFightBackRuntime").noteLoss(victimBot, killerID); } catch (_) { /* hunts are optional */ }
       noteEvent("loss", { characterID: victimID, killerCharacterID: killerID, killerName: names(killerID), systemID });
       if (!recent) require("./playerBotChatRuntime").onLoss(victimBot, { killerCharacterID: killerID, systemID }).catch(() => {});
@@ -325,6 +387,9 @@ async function flush() {
       settle(line.eventID, String(line.text || ""));
     }
     applyCommands((result && result.commands) || []);
+    if (result && Array.isArray(result.guides)) {
+      try { require("./playerBotCorpVoiceRuntime").noteLessons(result.guides); } catch (_) { /* shown when the brain sends them again */ }
+    }
   } catch (error) {
     state.stats.errors += 1;
     state.lastError = String(error && error.message || error).slice(0, 160);
@@ -368,17 +433,30 @@ function enqueue(event) {
 // most REPLY_WAIT_MS for the model, then the bot uses its own line.
 const REPLY_WAIT_MS = () => Math.max(250, Number(process.env.EVEJS_PLAYER_BOTS_BRAIN_REPLY_WAIT_MS) || 10_000);
 const REPLY_KINDS = new Set(["reply", "mention", "pm"]);
+function corpVoice(corporationID) {
+  try { return require("./playerBotCorpVoiceRuntime").voiceFor(corporationID); } catch (_) { return ""; }
+}
+
 function requestLine(bot, kind, values = {}) {
   if (!enabled()) return Promise.resolve(null);
   const waitMs = REPLY_KINDS.has(String(kind)) ? Math.min(REPLY_WAIT_MS(), LINE_WAIT_MS()) : LINE_WAIT_MS();
+  // A player is waiting on these: send the batch now, not on the next beat.
+  const urgent = REPLY_KINDS.has(String(kind));
   return new Promise((resolve) => {
+    if (urgent && state.timer) { clearTimeout(state.timer); state.timer = null; }
     const id = enqueue({
       type: "line",
       kind,
       characterID: positive(bot.characterID),
       persona: { name: bot.characterName, specialty: bot.specialty, corporationID: positive(bot.corporationID) },
+      voice: corpVoice(bot.corporationID),
       context: values,
     });
+    if (urgent) {
+      if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+      state.timer = setTimeout(() => { state.timer = null; flush().catch(() => {}); }, 50);
+      if (state.timer.unref) state.timer.unref();
+    }
     const timer = setTimeout(() => { state.stats.lineTimeouts = (state.stats.lineTimeouts || 0) + 1; settle(id, null); }, waitMs);
     if (timer.unref) timer.unref();
     state.waiting.set(id, { resolve, timer });
@@ -388,7 +466,22 @@ function requestLine(bot, kind, values = {}) {
 // Fire-and-forget game events the brain may react to with commands.
 function noteEvent(type, payload = {}) {
   if (!enabled()) return false;
-  enqueue({ type, ...payload });
+  const extra = {};
+  // The bot's corporation, so the brain can learn for it.
+  if (positive(payload.characterID) && !positive(payload.corporationID)) {
+    try {
+      const bot = require("./playerBotRuntime").getBotByCharacterID(positive(payload.characterID));
+      if (bot) Object.assign(extra, { corporationID: positive(bot.corporationID), botName: String(bot.characterName || "") });
+    } catch (_) { /* without a corporation */ }
+  }
+  for (const [idKey, nameKey] of [["attackerCharacterID", "attackerName"], ["killerCharacterID", "killerName"], ["victimCharacterID", "victimName"], ["playerCharacterID", "playerName"]]) {
+    if (!positive(payload[idKey]) || type === "player-name") continue;
+    try {
+      const preferred = require("./playerBotPlayerNamesRuntime").preferredName(payload[idKey]);
+      if (preferred) extra[nameKey] = preferred;
+    } catch (_) { /* character name */ }
+  }
+  enqueue({ type, ...payload, ...extra });
   return true;
 }
 
@@ -400,12 +493,19 @@ function buildSnapshot() {
   let watched = new Set();
   try { watched = require("./playerBotQuietTravelRuntime").playerSystems(); } catch (_) { watched = new Set(); }
   const roster = typeof bots.getPlanningRoster === "function" ? bots.getPlanningRoster() : bots.listBots();
+  // The ship a pilot flies, by name, so its chat talks about the real hull.
+  const shipOf = (bot) => {
+    try {
+      const typeID = positive((require("../character/characterState").getCharacterRecord(positive(bot.characterID)) || {}).shipTypeID);
+      return typeID ? String((require("../inventory/itemTypeRegistry").resolveItemByTypeID(typeID) || {}).name || "") : "";
+    } catch (_) { return ""; }
+  };
   const out = [];
   for (const bot of roster) {
     if (out.length >= 300) break;
     const presence = space.getBotPresenceInfo(bot);
     if (!presence || !watched.has(positive(presence.solarSystemID))) continue;
-    const operation = operations.getOperation(bot.characterID);
+    const operation = typeof operations.peekOperation === "function" ? operations.peekOperation(bot.characterID) : operations.getOperation(bot.characterID);
     out.push({
       characterID: positive(bot.characterID),
       name: bot.characterName,
@@ -413,9 +513,33 @@ function buildSnapshot() {
       specialty: bot.specialty,
       systemID: positive(presence.solarSystemID),
       inSpace: presence.inSpace === true,
+      ship: shipOf(bot),
       job: operation ? { kind: operation.kind, stage: operation.stage, status: operation.status } : null,
       idle: !operation || !["active", "holding"].includes(operation.status),
     });
+  }
+  // A few pilots nobody can hear, in pairs from the same corporation, for
+  // the brain's off-duty banter: a random stretch of the roster each time.
+  const offstage = [];
+  if (roster.length) {
+    const byCorp = new Map();
+    const start = Math.floor(Math.random() * roster.length);
+    for (let step = 0; step < Math.min(400, roster.length) && offstage.length < 6; step += 1) {
+      const bot = roster[(start + step) % roster.length];
+      const corporationID = positive(bot && bot.corporationID);
+      if (!corporationID || bot.status === "paused") continue;
+      const presence = space.getBotPresenceInfo(bot);
+      if (presence && watched.has(positive(presence.solarSystemID))) continue;
+      const first = byCorp.get(corporationID);
+      if (first === undefined) { byCorp.set(corporationID, bot); continue; }
+      if (first === null) continue;
+      byCorp.set(corporationID, null); // one pair a corporation
+      for (const member of [first, bot]) {
+        const operation = operations.getOperation(member.characterID);
+        offstage.push({ characterID: positive(member.characterID), name: member.characterName, corporationID, specialty: member.specialty,
+          ship: shipOf(member), job: operation ? { kind: operation.kind } : null });
+      }
+    }
   }
   // Bot corporations, compactly, for the brain's corp strategy.
   const corps = new Map();
@@ -430,14 +554,20 @@ function buildSnapshot() {
   const corporations = [...corps.values()].filter((row) => row.members >= 3).slice(0, 400).map((row) => {
     let hostile = false;
     try { hostile = require("./playerBotGrievanceRuntime").hasActiveHostiles(row.corporationID); } catch (_) { hostile = false; }
-    return { ...row, hostile };
+    let name = "";
+    try { name = String((require("../corporation/corporationState").getCorporationRecord(row.corporationID) || {}).corporationName || ""); } catch (_) { name = ""; }
+    return { ...row, hostile, ...(name ? { name } : {}) };
   });
   const players = [];
   for (const session of require("../chat/sessionRegistry").getSessions()) {
     if (!session || session._playerBotActor === true) continue;
     const characterID = positive(session.characterID || session.charid);
     if (!characterID) continue;
-    players.push({ characterID, corporationID: positive(session.corporationID || session.corpid), systemID: positive(session.solarsystemid2 || session.solarsystemid), inSpace: Boolean(session._space) });
+    const systemID = positive(session.solarsystemid2 || session.solarsystemid);
+    const lastSpokeAt = Number(state.lastPlayerChatBySystem.get(systemID) || 0);
+    let name = String(session.characterName || "");
+    try { name = require("./playerBotPlayerNamesRuntime").nameFor(characterID, name); } catch (_) { /* character name */ }
+    players.push({ characterID, name, lastSpokeAgoMs: lastSpokeAt ? Date.now() - lastSpokeAt : null, corporationID: positive(session.corporationID || session.corpid), systemID, inSpace: Boolean(session._space) });
   }
   // Gangs and capitals near players, for primary calls, retreats and commits.
   let gangs = [];
@@ -447,7 +577,26 @@ function buildSnapshot() {
   } catch (_) { gangs = []; }
   let capitals = [];
   try { capitals = require("./playerBotCapitalRuntime").status().slice(0, 40); } catch (_) { capitals = []; }
-  return { at: Date.now(), bots: out, players, corporations, gangs, capitals };
+  // Corporation guides their leadership wrote, for the corporations in view.
+  let voices = {};
+  try {
+    const ids = new Set([...out.map((bot) => bot.corporationID), ...offstage.map((bot) => bot.corporationID), ...corporations.map((row) => row.corporationID), ...gangs.map((gang) => positive(gang.corporationID))]);
+    voices = require("./playerBotCorpVoiceRuntime").voicesFor(ids);
+  } catch (_) { voices = {}; }
+  // Standing orders of the bot corporations, for the brain's hourly review.
+  let orders = {};
+  try { orders = require("./playerBotCorpOrdersRuntime").ordersFor(corporations.map((row) => row.corporationID)); } catch (_) { orders = {}; }
+  // Industry for the brain's hourly pass: what each bot corporation has
+  // queued, still needs, and a priced shortlist of products.
+  let industry = {};
+  try {
+    const chains = require("./playerBotIndustryChainRuntime");
+    for (const row of corporations.slice(0, 200)) {
+      const view = chains.brainView(row.corporationID);
+      if (view) industry[row.corporationID] = view;
+    }
+  } catch (_) { industry = {}; }
+  return { at: Date.now(), bots: out, offstage, players, corporations, gangs, capitals, voices, orders, industry };
 }
 
 // Calls the brain made for gangs and capitals near players (2 minutes).
@@ -472,11 +621,13 @@ function applyCommands(commands) {
       const previous = state.gangCalls.get(positive(command.gangID)) || {};
       state.gangCalls.set(positive(command.gangID), { ...previous, until: Date.now() + BRAIN_CALL_MS,
         ...(command.type === "gang-primary" ? { primaryID: positive(command.targetEntityID) } : { retreat: command.retreat !== false }) });
+      if (state.gangCalls.size > 2_000) state.gangCalls.delete(state.gangCalls.keys().next().value);
       state.stats.commands += 1;
       continue;
     }
     if (command && command.type === "capital-commit") {
       state.capitalCalls.set(positive(command.corporationID), { commit: command.commit === true, until: Date.now() + BRAIN_CALL_MS * 5 });
+      if (state.capitalCalls.size > 2_000) state.capitalCalls.delete(state.capitalCalls.keys().next().value);
       state.stats.commands += 1;
       continue;
     }
@@ -485,10 +636,25 @@ function applyCommands(commands) {
       state.stats.commands += 1;
       continue;
     }
+    if (command && command.type === "corp-industry" && Array.isArray(command.build)) {
+      try { require("./playerBotIndustryChainRuntime").brainQueue(positive(command.corporationID), command.build); } catch (_) { /* refused */ }
+      state.stats.commands += 1;
+      continue;
+    }
+    if (command && command.type === "corp-orders" && Array.isArray(command.orders)) {
+      try { require("./playerBotCorpOrdersRuntime").applyBrainOrders(positive(command.corporationID), command.orders.map(String).slice(0, 3)); } catch (_) { /* refused */ }
+      state.stats.commands += 1;
+      continue;
+    }
     if (command && command.type === "corp-priorities" && Array.isArray(command.priorityIDs)) {
       state.corpPriorities.set(positive(command.corporationID), {
         priorityIDs: command.priorityIDs.map(String).slice(0, 8), until: Date.now() + CORP_PRIORITY_MS,
       });
+      if (state.corpPriorities.size > 2_000) {
+        const nowMs = Date.now();
+        for (const [k, v] of state.corpPriorities) if (!v || v.until <= nowMs) state.corpPriorities.delete(k);
+        if (state.corpPriorities.size > 2_000) state.corpPriorities.delete(state.corpPriorities.keys().next().value);
+      }
       state.stats.commands += 1;
       continue;
     }
@@ -500,19 +666,57 @@ function applyCommands(commands) {
         const session = require("../chat/sessionRegistry").findSessionByCharacterID(positive(command.targetCharacterID));
         const scene = session && session._space && require("../../space/runtime").getSceneForSession(session);
         const ship = scene && scene.getShipEntityForSession(session);
-        if (ship) require("./playerBotFightBackRuntime").engage(bot, ship.itemID);
+        if (ship) {
+          const sysSec = Number((require("../../space/worldData").getSolarSystemByID(positive(scene.systemID)) || {}).security);
+          const targetID = positive(command.targetCharacterID);
+          let legal = Number.isFinite(sysSec) && sysSec < 0.45;
+          if (!legal && targetID) {
+            try {
+              const cw = require("../security/crimewatchState");
+              legal = cw.isCharacterCriminal(targetID) === true || cw.isCharacterSuspect(targetID) === true;
+            } catch (_) {}
+            if (!legal) {
+              try {
+                legal = require("./playerBotGrievanceRuntime").atWar(positive(bot.corporationID), positive(session.corporationID || session.corpid)) === true;
+              } catch (_) {}
+            }
+          }
+          if (legal) require("./playerBotFightBackRuntime").engage(bot, ship.itemID);
+        }
       } else if (command.type === "say" && command.text) {
         require("./playerBotChatRuntime")._testing.said.delete(positive(bot.characterID));
         require("./playerBotChatRuntime").say(bot, "brain", { text: String(command.text) }).catch(() => {});
       } else if (command.type === "assign" && WORK_KINDS.has(String(command.kind))) {
         state.preferredWork.set(positive(bot.characterID), { kind: String(command.kind), until: Date.now() + PREFERENCE_MS });
+        if (state.preferredWork.size > 5_000) {
+          const nowMs = Date.now();
+          for (const [k, v] of state.preferredWork) if (!v || v.until <= nowMs) state.preferredWork.delete(k);
+          if (state.preferredWork.size > 5_000) state.preferredWork.delete(state.preferredWork.keys().next().value);
+        }
       } else if (command.type === "recall") {
         // Pull a bot out of danger: stop the job and dock at home.
         const operations = require("./playerBotOperationRuntime");
-        const job = operations.getOperation(bot.characterID);
+        const job = typeof operations.peekOperation === "function" ? operations.peekOperation(bot.characterID) : operations.getOperation(bot.characterID);
         if (job && ["mine", "haul", "sell", "pi-collect", "gather", "trade-run"].includes(job.kind)) {
           operations.requestThreatRetreat(bot.characterID, 0, String(command.reason || "corp recall").slice(0, 80));
         }
+      } else if (command.type === "trade-deal") {
+        // A player asked this pilot's corporation for a trade deal.
+        const result = require("./playerBotTradeDealsRuntime").openFromChat(bot, positive(command.playerCharacterID));
+        const chat = require("./playerBotChatRuntime");
+        chat._testing.said.delete(positive(bot.characterID));
+        chat.say(bot, "brain", { text: String(result.message || "").slice(0, 190) }, command.room ? { room: String(command.room) } : {}).catch(() => {});
+      } else if (command.type === "fleet-up") {
+        require("./playerBotFleetUpRuntime").fleetUp(bot, positive(command.playerCharacterID));
+      } else if (command.type === "share-location") {
+        const chat = require("./playerBotChatRuntime");
+        const link = chat.locationLink(bot);
+        if (link) {
+          chat._testing.said.delete(positive(bot.characterID));
+          chat.say(bot, "brain", { text: link }, command.room ? { room: String(command.room) } : {}).catch(() => {});
+        }
+      } else if (command.type === "change-fit") {
+        require("./playerBotFleetUpRuntime").changeFit(bot, String(command.style || ""));
       } else if (command.type === "go-home") {
         const home = require("./playerBotEconomyRuntime").getHubStationIDForBot(bot);
         if (home) require("./playerBotOperationRuntime").startRelocation(bot.characterName, home);
@@ -534,7 +738,7 @@ function status() {
 function start() {
   listen(); // mentions and private messages get canned answers without a brain
   if (!url() || state.heartbeat) return;
-  state.heartbeat = setInterval(() => { if (!state.queue.length) flush().catch(() => {}); }, SNAPSHOT_MS);
+  state.heartbeat = setInterval(() => { if (require("./playerBotOverrideRuntime").isOn()) return; if (!state.queue.length) flush().catch(() => {}); }, SNAPSHOT_MS);
   if (state.heartbeat.unref) state.heartbeat.unref();
   listen();
 }
@@ -552,5 +756,5 @@ module.exports = {
   requestLine,
   start,
   status,
-  _testing: { state, flush, applyCommands, buildSnapshot, pollKillmails, onChannelMessage, onLocalMessage },
+  _testing: { state, flush, applyCommands, buildSnapshot, pollKillmails, onChannelMessage, onLocalMessage, namesBot, notePlayerName },
 };

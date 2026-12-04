@@ -321,6 +321,10 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       }
       return;
     }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/industry-catalog") {
+      sendJson(response, 200, require("./playerBotIndustryChainRuntime").buildCatalog());
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/v1/dashboard/war-economy") {
       const economy = require("./playerBotWarEconomyRuntime").overview();
       let gangs = [];
@@ -583,6 +587,13 @@ function createPlayerBotAddonApiRuntime(options = {}) {
     }
     if (request.method === "PATCH" && url.pathname === "/v1/dashboard/settings") {
       const body = await readBody(request);
+      // The player override is a switch of its own, not a stored setting.
+      if (Object.hasOwn(body, "playerOverride")) {
+        const override = require("./playerBotOverrideRuntime").set(body.playerOverride === true);
+        if (typeof dashboard.invalidate === "function") dashboard.invalidate();
+        sendJson(response, 200, { settings: configuration.getSettings(), playerOverride: override.on, message: override.message });
+        return;
+      }
       const result = configuration.updateSettings(body);
       if (!result.success) {
         sendJson(response, 400, { error: result.message || "PLAYERBOT_SETTINGS_INVALID" });
@@ -741,6 +752,11 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       }
       return;
     }
+    if (request.method === "POST" && (url.pathname === "/v1/cycles" || url.pathname === "/v1/roster/seed-step") &&
+        require("./playerBotOverrideRuntime").isOn()) {
+      sendJson(response, 429, { error: "PLAYERBOTS_PLAYER_OVERRIDE", retryAfterMs: 15_000 });
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/v1/cycles") {
       const playerPriorityLoad = loadController.getStatus();
       if (playerPriorityLoad.pauseAddonCycles) {
@@ -833,6 +849,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       cycle = {
         cycleID: `${now}-${crypto.randomBytes(8).toString("hex")}`,
         characterIDs,
+        characterIDSet: new Set(characterIDs),
         groups,
         memberCount: memberIDs.length,
         roster,
@@ -856,7 +873,10 @@ function createPlayerBotAddonApiRuntime(options = {}) {
         return;
       }
       const characterID = Number(stepMatch[2]);
-      if (!cycle.characterIDs.includes(characterID)) {
+      const cycleIDSet = cycle.characterIDSet instanceof Set
+        ? cycle.characterIDSet
+        : (cycle.characterIDSet = new Set(cycle.characterIDs));
+      if (!cycleIDSet.has(characterID)) {
         sendJson(response, 404, { error: "PLAYERBOT_NOT_IN_CYCLE" });
         return;
       }
@@ -926,9 +946,12 @@ function createPlayerBotAddonApiRuntime(options = {}) {
         return;
       }
       const body = await readBody(request);
+      const cycleIDSet = cycle.characterIDSet instanceof Set
+        ? cycle.characterIDSet
+        : (cycle.characterIDSet = new Set(cycle.characterIDs));
       const failedCharacterIDs = [...new Set((Array.isArray(body.failedCharacterIDs) ? body.failedCharacterIDs : [])
         .map((value) => Math.trunc(Number(value) || 0))
-        .filter((id) => cycle.characterIDs.includes(id) && !cycle.results.has(id)))];
+        .filter((id) => cycleIDSet.has(id) && !cycle.results.has(id)))];
       const failedIDSet = new Set(failedCharacterIDs);
       const failedStepsByID = new Map();
       for (const step of Array.isArray(body.failedSteps) ? body.failedSteps : []) {

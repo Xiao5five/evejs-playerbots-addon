@@ -72,7 +72,12 @@ async function handleIncomingThreat(payload, dependencies = {}) {
   const attacker = resolveAttacker(payload.scene, payload.attackerEntity);
   const attackerEntityID = positiveID(attacker && attacker.itemID);
   if (!attackerEntityID) return { handled: false, reason: "attacker-entity-unavailable" };
-  let operation = operationRuntime.getOperation(bot.characterID);
+  const readOperation = (id) => (
+    typeof operationRuntime.peekOperation === "function"
+      ? operationRuntime.peekOperation(id)
+      : operationRuntime.getOperation(id)
+  );
+  let operation = readOperation(bot.characterID);
   // A miner, shot by a rat or a pilot, fights with its combat drones and
   // calls for help; it leaves only when its tank runs low or it has nothing
   // to fight with (playerBotMinerDefenseRuntime).
@@ -86,7 +91,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     if (escortID) {
       try {
         const escortBot = playerBots.getBotByCharacterID(escortID);
-        const escortOperation = operationRuntime.getOperation(escortID);
+        const escortOperation = readOperation(escortID);
         if (escortBot && escortOperation && escortOperation.kind === "combat" && ["active", "holding"].includes(escortOperation.status)) {
           const decision = combatRuntime.assessDefensiveResponse(escortBot, attacker, payload.scene, escortOperation);
           if (decision.action === "engage") operationRuntime.setDefensiveCombatTarget(escortID, attackerEntityID, `protecting miner ${bot.characterName}`);
@@ -113,7 +118,16 @@ async function handleIncomingThreat(payload, dependencies = {}) {
   // Fleet duty answers its own attackers: combat and escort pilots shoot back,
   // and every pilot stays with its fleet commander instead of running home.
   if (operation && operation.kind === "fleet-duty" && ["active", "holding"].includes(operation.status)) {
-    require("./playerBotFleetCommandRuntime").noteIncomingThreat(bot.characterID, attackerEntityID);
+    const fleets = require("./playerBotFleetCommandRuntime");
+    fleets.noteIncomingThreat(bot.characterID, attackerEntityID);
+    // A fleet with its guard out on grid handles it without a word; one
+    // without asks for help in corp chat and local, with where it is.
+    if (!fleets.liveGuardFor(bot.characterID)) {
+      try {
+        const defense = dependencies.minerDefense || require("./playerBotMinerDefenseRuntime");
+        if (defense.enabled()) defense.callForHelp(bot, attacker, payload.scene, operation);
+      } catch (_) { /* the fleet fights on */ }
+    }
     wake(bot.characterID);
     return { handled: true, action: "fleet-duty-wake", attackerEntityID };
   }
@@ -169,7 +183,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     } else if (operation && operation.kind === "mine" && Number(operation.escortCharacterID) > 0) {
       const escortID = Number(operation.escortCharacterID);
       const escortBot = playerBots.getBotByCharacterID(escortID);
-      const escortOperation = operationRuntime.getOperation(escortID);
+      const escortOperation = readOperation(escortID);
       if (escortBot && escortOperation && escortOperation.kind === "combat" &&
           ["active", "holding"].includes(escortOperation.status)) {
         const decision = combatRuntime.assessDefensiveResponse(escortBot, attacker, payload.scene, escortOperation);
@@ -197,7 +211,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
   if (operation && operation.kind === "mine") {
     const escortID = positiveID(operation.escortCharacterID);
     const escortBot = escortID && playerBots.getBotByCharacterID(escortID);
-    const escortOperation = escortID && operationRuntime.getOperation(escortID);
+    const escortOperation = escortID && readOperation(escortID);
     let escortDecision = null;
     if (escortBot && escortOperation && escortOperation.kind === "combat" &&
         ["active", "holding"].includes(escortOperation.status) &&
